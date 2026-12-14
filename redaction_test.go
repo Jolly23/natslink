@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -75,11 +76,28 @@ func assertNoCredential(t *testing.T, err error) {
 // Event callbacks must redact too; fixing only the Probe/Start return values is not
 // enough. Capture the nats Options and invoke the installed callbacks directly,
 // using an invalid URL to avoid network access and background reconnects.
-type errorCaptureLogger struct{ text strings.Builder }
+type errorCaptureLogger struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
 
-func (l *errorCaptureLogger) Info(_ string, args ...any)  { fmt.Fprint(&l.text, args...) }
-func (l *errorCaptureLogger) Warn(_ string, args ...any)  { fmt.Fprint(&l.text, args...) }
-func (l *errorCaptureLogger) Error(_ string, args ...any) { fmt.Fprint(&l.text, args...) }
+func (l *errorCaptureLogger) record(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.text.WriteString(msg)
+	l.text.WriteByte(' ')
+	fmt.Fprintln(&l.text, args...)
+}
+
+func (l *errorCaptureLogger) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.String()
+}
+
+func (l *errorCaptureLogger) Info(msg string, args ...any)  { l.record(msg, args...) }
+func (l *errorCaptureLogger) Warn(msg string, args ...any)  { l.record(msg, args...) }
+func (l *errorCaptureLogger) Error(msg string, args ...any) { l.record(msg, args...) }
 
 func TestConnectionCallbacksRedactCredentials(t *testing.T) {
 	logger := &errorCaptureLogger{}
@@ -98,7 +116,16 @@ func TestConnectionCallbacksRedactCredentials(t *testing.T) {
 	cause := errors.New("peer rejected synthetic-secret at nats://synthetic-secret@127.0.0.1:bad")
 	options.DisconnectedErrCB(nil, cause)
 	options.AsyncErrorCB(nil, nil, cause)
-	if strings.Contains(logger.text.String(), "synthetic-secret") {
+	if strings.Contains(logger.String(), "synthetic-secret") {
 		t.Fatal("connection callback leaked credential")
+	}
+}
+
+func TestStaticNatsSentinelsSkipShortSecretMangling(t *testing.T) {
+	// A 1-char username ("u") must not corrupt static nats.go error text such as
+	// "nats: outbound buffer limit exceeded", and must return the sentinel as-is.
+	got := redactError("nats://u:secretpass@127.0.0.1:4222", nats.ErrReconnectBufExceeded)
+	if got != nats.ErrReconnectBufExceeded {
+		t.Fatalf("sentinel altered: got %q, want original sentinel", got)
 	}
 }

@@ -6,6 +6,42 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-14
+
+### Fixed
+- Queue-group subscriptions (`SubscriberOptions.QueueGroup != ""`) now recover
+  from server-side permission rejections: `probeConn` probes without joining
+  the queue group (so it never steals messages) and matches the resulting
+  non-queue permission error instead of requiring the subscriber's queue name
+  on the probe response.
+- Consecutive subscription-rejection backoff counters now reset once a live
+  message is delivered on the connection (without adding locking to the
+  delivery hot path), and server-rejection retries no longer emit a false
+  `subscribe retried after failed resume` log line before the server answers.
+- A mirrored `Subscriber.Stats()` snapshot with some endpoints connected and
+  some disconnected no longer reports `Status: "CONNECTED"` alongside
+  `Connected: false`; `Status` reflects the first disconnected endpoint while
+  `Server` and `Cluster` continue to report the active endpoint.
+- Static `nats.go` sentinel errors (`ErrReconnectBufExceeded`, `ErrMaxPayload`,
+  `ErrConnectionClosed`, ...) return immediately from `redactError` with zero
+  allocations and without short username fragments mangling fixed error text.
+
+### Added
+- `ProbeEach(urls ...string) error`: non-panicking multi-endpoint startup probe
+  paired with `MustProbeEach`.
+- `Subscriber.EndpointStats() []Stats`: per-endpoint statistics snapshots for
+  attributing degradation on mirrored subscribers (matching `natslink-rs`).
+- `PublisherPool.QueueDropped() uint64`: endpoint send-queue discards summed
+  once per endpoint rather than repeated across per-endpoint pool members.
+
+### Changed
+- Performance: `DedupSet` omits per-entry timestamp storage in capacity-only
+  mode (`window == 0`, halving ring memory); mirrored publishing clears settled
+  payload slices so queued wrappers do not retain large payloads;
+  `Subscriber.Stats()` keeps divergence candidates on the stack for up to eight
+  endpoints; `WaitConnected` wakes immediately on connect/reconnect signals
+  instead of 50 ms polling sleeps.
+
 ## [1.8.4] - 2026-10-23
 
 ### Fixed
@@ -276,7 +312,9 @@ First public release as a standalone Go module at
   pool with visible drops, `SyncMode` and `GoPerMessage` dispatch, periodic
   status reporting, `Probe` / `MustProbe`.
 
-[Unreleased]: https://github.com/Jolly23/natslink/compare/v1.8.3...HEAD
+[Unreleased]: https://github.com/Jolly23/natslink/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/Jolly23/natslink/compare/v1.8.4...v1.9.0
+[1.8.4]: https://github.com/Jolly23/natslink/compare/v1.8.3...v1.8.4
 [1.8.3]: https://github.com/Jolly23/natslink/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/Jolly23/natslink/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/Jolly23/natslink/compare/v1.8.0...v1.8.1

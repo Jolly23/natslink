@@ -203,13 +203,17 @@ type mirrorMsg struct {
 }
 
 // settle records one endpoint's outcome; the last endpoint to settle counts
-// the message as lost at the pool level if no endpoint accepted it.
+// the message as lost at the pool level if no endpoint accepted it and
+// releases the payload reference for GC.
 func (m *mirrorMsg) settle(p *PublisherPool, failed bool) {
 	if failed {
 		m.failed.Add(1)
 	}
-	if m.remaining.Add(-1) == 0 && int(m.failed.Load()) == len(p.groups) {
-		p.dropped.Add(1)
+	if m.remaining.Add(-1) == 0 {
+		if int(m.failed.Load()) == len(p.groups) {
+			p.dropped.Add(1)
+		}
+		m.data = nil
 	}
 }
 
@@ -669,7 +673,8 @@ func (p *PublisherPool) Endpoints() int {
 }
 
 // Dropped returns the cumulative count of messages for which every endpoint
-// failed and the whole message was discarded. In a mirrored pool this is
+// failed and the whole message was discarded (including calls rejected because
+// the pool was not running or already stopped). In a mirrored pool this is
 // settled asynchronously, once the last endpoint's send goroutine has handled
 // the message (or dropped it at the queue).
 // This is the pool's true message-loss count: a single connection's
@@ -679,6 +684,22 @@ func (p *PublisherPool) Endpoints() int {
 // grossly overstates loss (false alarms).
 func (p *PublisherPool) Dropped() uint64 {
 	return p.dropped.Load()
+}
+
+// QueueDropped returns the cumulative count of endpoint copies discarded by
+// mirrored send queues (queue full by entries or bytes, or still queued when
+// Stop gave up on a stalled send goroutine), summed once per endpoint. Always 0
+// for plain (single-endpoint) pools. Unlike summing Stats()[i].QueueDropped
+// across members, this does not multiply the count by the per-endpoint pool size.
+func (p *PublisherPool) QueueDropped() uint64 {
+	if !p.async {
+		return 0
+	}
+	var total uint64
+	for _, g := range p.groups {
+		total += g.dropped.Load()
+	}
+	return total
 }
 
 // Stats returns a statistics snapshot per connection in the pool, flattened by

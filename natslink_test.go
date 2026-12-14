@@ -832,3 +832,58 @@ func TestPauseResumeStateWithoutServer(t *testing.T) {
 		t.Fatalf("Resume after Stop = %v", err)
 	}
 }
+
+func TestProbeEachAndQueueDroppedAggregation(t *testing.T) {
+	if err := ProbeEach(); err != nil {
+		t.Fatalf("empty ProbeEach = %v, want nil", err)
+	}
+	err := ProbeEach("nats://secret-tok@127.0.0.1:1")
+	if err == nil {
+		t.Fatal("ProbeEach to closed port must fail")
+	}
+	if strings.Contains(err.Error(), "secret-tok") {
+		t.Fatalf("ProbeEach leaked token: %v", err)
+	}
+
+	plain, err := NewPublisherPool(3, PublisherOptions{
+		Options: Options{URL: "nats://127.0.0.1:1", Topic: "t", ReportInterval: -1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plain.QueueDropped(); got != 0 {
+		t.Fatalf("plain QueueDropped = %d, want 0", got)
+	}
+
+	mirrored, err := NewMirroredPublisherPool([]string{"nats://127.0.0.1:1", "nats://127.0.0.1:2"}, 3, PublisherOptions{
+		Options: Options{Topic: "t", ReportInterval: -1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirrored.groups[0].dropped.Store(5)
+	mirrored.groups[1].dropped.Store(7)
+	// Every member of an endpoint reports that endpoint's queue drops in Stats(),
+	// whereas QueueDropped() sums once per endpoint (5 + 7 = 12, not 3 * 12 = 36).
+	if got := mirrored.QueueDropped(); got != 12 {
+		t.Fatalf("mirrored QueueDropped = %d, want 12", got)
+	}
+}
+
+func TestSubscriberEndpointStatsAndDegradedStatus(t *testing.T) {
+	ms, err := NewMirroredSubscriber([]string{"nats://127.0.0.1:1", "nats://127.0.0.1:2"}, SubscriberOptions{
+		Options: Options{Topic: "t", Name: "msub", ReportInterval: -1},
+		Handler: func(*nats.Msg) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eps := ms.EndpointStats()
+	if len(eps) != 2 || eps[0].Name != "msub-e0" || eps[1].Name != "msub-e1" {
+		t.Fatalf("EndpointStats = %+v", eps)
+	}
+	merged := ms.Stats()
+	if merged.Connected || merged.Status != "no-conn" {
+		t.Fatalf("unstarted merged Stats = %+v", merged)
+	}
+}

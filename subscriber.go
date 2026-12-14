@@ -431,14 +431,27 @@ func (s *Subscriber) Conn() *nats.Conn {
 	return s.links[0].Conn()
 }
 
+// EndpointStats returns a statistics snapshot per endpoint in urls order
+// (always one entry for the plain constructor). Use it to attribute which
+// endpoint is degraded when a mirrored subscriber's merged Stats().Connected
+// reports false.
+func (s *Subscriber) EndpointStats() []Stats {
+	out := make([]Stats, 0, len(s.links))
+	for _, l := range s.links {
+		out = append(out, l.Stats())
+	}
+	return out
+}
+
 // Stats returns a statistics snapshot merged across endpoints; safe to call
 // concurrently at any time. Merge rules:
 //   - Name is the first endpoint's connection name (plain constructor: the
 //     connection name itself);
 //   - Connected is true only when every endpoint is connected (endpoint
 //     degradation shows up immediately as not connected, so a host's "degraded"
-//     alert covers it for free); Status/Server/Cluster come from the first
-//     connected endpoint, or from the first endpoint when none is connected;
+//     alert covers it for free); Server/Cluster come from the first connected
+//     endpoint (if any), while Status reflects the first disconnected endpoint
+//     when degraded (!Connected) so Connected=false never reports "CONNECTED";
 //   - counters (Reconnects/Rebuilds/In*/Out*/SlowConsumers) are summed across endpoints;
 //   - Dropped is the worker-queue overflow count (the queue is shared, so it is
 //     a single value anyway). Note that under mirroring each message has M
@@ -455,22 +468,25 @@ func (s *Subscriber) Stats() Stats {
 	// link through the stats hook would scan the endpoints N extra times.
 	if len(s.links) > 0 {
 		out.Name = s.links[0].o.Name
-	}
-	if len(s.links) > 0 {
 		out.Running = s.links[0].running.Load()
 	}
 	allConnected := len(s.links) > 0
+	connectedStatus := "no-conn"
+	disconnectedStatus := "no-conn"
+	haveDisconnectedStatus := false
 	for _, l := range s.links {
 		st := l.rawStats()
 		if st.Connected {
 			if !out.Connected {
 				out.Connected = true
-				out.Status, out.Server, out.Cluster = st.Status, st.Server, st.Cluster
+				connectedStatus = st.Status
+				out.Server, out.Cluster = st.Server, st.Cluster
 			}
 		} else {
 			allConnected = false
-			if out.Status == "no-conn" {
-				out.Status = st.Status
+			if !haveDisconnectedStatus {
+				haveDisconnectedStatus = true
+				disconnectedStatus = st.Status
 			}
 		}
 		out.Reconnects += st.Reconnects
@@ -482,6 +498,11 @@ func (s *Subscriber) Stats() Stats {
 		out.SlowConsumers += st.SlowConsumers
 	}
 	out.Connected = out.Connected && allConnected
+	if out.Connected {
+		out.Status = connectedStatus
+	} else {
+		out.Status = disconnectedStatus
+	}
 	if s.msgCh != nil {
 		out.QueueLen = len(s.msgCh)
 		out.QueueCap = cap(s.msgCh)
@@ -516,6 +537,7 @@ func (s *Subscriber) subscribeConn(l *link, conn *nats.Conn) error {
 	s.subMu.Lock()
 	defer s.subMu.Unlock()
 	s.conns[l] = conn
+	l.hadRejections.Store(false)
 	delete(s.rejections, l) // a new connection starts with a clean rejection history
 	// The old connection's subscription dies with the old connection (the rebuild
 	// discards it after the swap), so drop the record first lest Pause call
@@ -524,7 +546,7 @@ func (s *Subscriber) subscribeConn(l *link, conn *nats.Conn) error {
 	if s.paused {
 		return nil
 	}
-	sub, err := s.subscribe(conn)
+	sub, err := s.subscribe(l, conn)
 	if err != nil {
 		return err
 	}
@@ -537,6 +559,7 @@ func (s *Subscriber) subscribeConn(l *link, conn *nats.Conn) error {
 // which case Resume re-subscribes). Caller holds subMu.
 func (s *Subscriber) noteRejection(l *link, err error) {
 	s.rejections[l]++
+	l.hadRejections.Store(true)
 	wait := rejectionBackoff(s.rejections[l])
 	l.o.Logger.Warn("[natslink] subscription rejected by server, retrying",
 		"client", l.o.Name, "topic", l.o.Topic, "rejections", s.rejections[l], "next_wait", wait, "err", err)
@@ -544,6 +567,12 @@ func (s *Subscriber) noteRejection(l *link, err error) {
 		s.healing = true
 		go s.heal(wait)
 	}
+}
+
+func (s *Subscriber) clearRejections(l *link) {
+	s.subMu.Lock()
+	delete(s.rejections, l)
+	s.subMu.Unlock()
 }
 
 // setSub / clearSub are the only writers of the handle map; each bumps the
@@ -559,7 +588,7 @@ func (s *Subscriber) clearSub(l *link) {
 }
 
 // subscribe sends the SUB for this topic on conn and applies the client buffer limits. Caller holds subMu.
-func (s *Subscriber) subscribe(conn *nats.Conn) (*nats.Subscription, error) {
+func (s *Subscriber) subscribe(l *link, conn *nats.Conn) (*nats.Subscription, error) {
 	var (
 		sub *nats.Subscription
 		err error
@@ -569,10 +598,11 @@ func (s *Subscriber) subscribe(conn *nats.Conn) (*nats.Subscription, error) {
 			return nil, err
 		}
 	}
+	cb := s.dispatchFor(l)
 	if s.queueGroup != "" {
-		sub, err = conn.QueueSubscribe(s.topic, s.queueGroup, s.dispatch)
+		sub, err = conn.QueueSubscribe(s.topic, s.queueGroup, cb)
 	} else {
-		sub, err = conn.Subscribe(s.topic, s.dispatch)
+		sub, err = conn.Subscribe(s.topic, cb)
 	}
 	if err != nil {
 		return nil, err
@@ -801,10 +831,23 @@ func (s *Subscriber) probeConn(conn *nats.Conn) probeVerdict {
 		return probeInconclusive
 	}
 	after := conn.LastError()
-	if after != before && isSubscriptionRejection(after) && s.rejectionMatches(after) {
+	if after != before && isSubscriptionRejection(after) && s.probeRejectionMatches(after) {
 		return probeRejected
 	}
 	return probeAccepted
+}
+
+// probeRejectionMatches reports whether a permissions violation answers
+// probeConn's temporary non-queue subscription on s.topic. Because probeConn
+// never joins s.queueGroup (to avoid stealing messages from the real handle),
+// the server's error for a rejected probe names s.topic with no queue group.
+func (s *Subscriber) probeRejectionMatches(err error) bool {
+	subject, ok := quotedToken(rejectedSubjectRe, err.Error())
+	if !ok || subject != s.topic {
+		return false
+	}
+	_, hasQueue := quotedToken(rejectedQueueRe, err.Error())
+	return !hasQueue
 }
 
 // rejectionMatches reports whether a permissions violation concerns this
@@ -894,7 +937,7 @@ func (s *Subscriber) reconcileLocked(retry bool) (errs []error, failed []*link) 
 		if _, ok := s.subs[l]; ok {
 			continue
 		}
-		sub, err := s.subscribe(conn)
+		sub, err := s.subscribe(l, conn)
 		if err != nil {
 			if errors.Is(err, nats.ErrConnectionClosed) {
 				continue // connection closed mid-SUB: likewise the rebuild's job
@@ -904,7 +947,7 @@ func (s *Subscriber) reconcileLocked(retry bool) (errs []error, failed []*link) 
 			continue
 		}
 		s.setSub(l, sub)
-		if retry {
+		if retry && s.rejections[l] == 0 {
 			l.o.Logger.Info("[natslink] subscribe retried after failed resume", "client", l.o.Name, "topic", l.o.Topic)
 		}
 	}
@@ -995,9 +1038,10 @@ func (s *Subscriber) subState() (paused bool, diverged int) {
 		conn      *nats.Conn
 		unaligned bool
 	}
+	var candsBuf [8]candidate
+	cands := candsBuf[:0]
 	s.subMu.Lock()
 	paused = s.paused
-	cands := make([]candidate, 0, len(s.links))
 	for _, l := range s.links {
 		if conn := s.conns[l]; conn != nil {
 			_, subscribed := s.subs[l]
@@ -1018,6 +1062,16 @@ func (s *Subscriber) IsPaused() bool {
 	s.subMu.Lock()
 	defer s.subMu.Unlock()
 	return s.paused
+}
+
+// dispatchFor binds an endpoint's rejection-reset latch to dispatch.
+func (s *Subscriber) dispatchFor(l *link) nats.MsgHandler {
+	return func(msg *nats.Msg) {
+		if l.hadRejections.Load() && l.hadRejections.CompareAndSwap(true, false) {
+			s.clearRejections(l)
+		}
+		s.dispatch(msg)
+	}
 }
 
 // dispatch runs on the NATS delivery goroutine (under mirroring each endpoint

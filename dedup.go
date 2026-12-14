@@ -39,21 +39,17 @@ type DedupSet struct {
 	base   time.Time     // monotonic reference for entry ages
 
 	mu   sync.Mutex
-	ring []dedupEntry
+	ring []uint64
+	at   []int64        // nanoseconds since base; allocated only when window > 0
 	next int            // slot the next insert overwrites
 	n    int            // filled slots, up to len(ring)
 	seen map[uint64]int // hash -> slot index in ring
 }
 
-type dedupEntry struct {
-	hash uint64
-	at   int64 // nanoseconds since base; only meaningful when window > 0
-}
-
 // NewDedupSet creates a set remembering the last entries distinct payloads
 // (<= 0 selects 4096). A positive window additionally expires an entry once it
 // is older than the window; 0 disables age expiry. Memory is fixed at about
-// 40 bytes per entry.
+// 32-48 bytes per entry.
 func NewDedupSet(entries int, window time.Duration) *DedupSet {
 	if entries <= 0 {
 		entries = defaultDedupEntries
@@ -61,11 +57,16 @@ func NewDedupSet(entries int, window time.Duration) *DedupSet {
 	if window < 0 {
 		window = 0
 	}
+	var at []int64
+	if window > 0 {
+		at = make([]int64, entries)
+	}
 	return &DedupSet{
 		seed:   maphash.MakeSeed(),
 		window: window,
 		base:   time.Now(),
-		ring:   make([]dedupEntry, entries),
+		ring:   make([]uint64, entries),
+		at:     at,
 		seen:   make(map[uint64]int, entries),
 	}
 }
@@ -93,7 +94,7 @@ func (d *DedupSet) SeenKey(key uint64) bool {
 	}
 	d.mu.Lock()
 	if idx, ok := d.seen[key]; ok {
-		if d.window == 0 || now-d.ring[idx].at <= int64(d.window) {
+		if d.window == 0 || now-d.at[idx] <= int64(d.window) {
 			d.mu.Unlock()
 			return true
 		}
@@ -109,14 +110,18 @@ func (d *DedupSet) SeenKey(key uint64) bool {
 		// after an age expiry the same hash lives in a newer slot and must stay
 		// mapped. (A hash absent from the map yields index 0; the comparison
 		// makes that a no-op except for slot 0, where deleting a missing key is
-		// equally harmless.)
-		if old := d.ring[slot].hash; d.seen[old] == slot {
+		// equally harmless.) Skipping old == key avoids delete+reinsert when an
+		// expired key wraps onto its own slot.
+		if old := d.ring[slot]; old != key && d.seen[old] == slot {
 			delete(d.seen, old)
 		}
 	} else {
 		d.n++
 	}
-	d.ring[slot] = dedupEntry{hash: key, at: now}
+	d.ring[slot] = key
+	if d.at != nil {
+		d.at[slot] = now
+	}
 	d.seen[key] = slot
 	d.next++
 	if d.next == len(d.ring) {
