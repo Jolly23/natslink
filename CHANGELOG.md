@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.8.5] - 2026-12-14
+## [1.9.0] - 2026-12-14
 
 ### Fixed
 - Queue-group subscriptions (`SubscriberOptions.QueueGroup != ""`) now recover
@@ -36,11 +36,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - Performance: `DedupSet` omits per-entry timestamp storage in capacity-only
-  mode (`window == 0`, halving ring memory) and uses 32-bit slot indices;
-  mirrored publishing pools `mirrorMsg` wrappers and clears payload slices upon
-  settlement; `Subscriber.Stats()` keeps divergence candidates on the stack for
-  up to eight endpoints; `WaitConnected` wakes immediately on connect/reconnect
-  signals instead of 50 ms polling sleeps.
+  mode (`window == 0`, halving ring memory); mirrored publishing clears settled
+  payload slices so queued wrappers do not retain large payloads;
+  `Subscriber.Stats()` keeps divergence candidates on the stack for up to eight
+  endpoints; `WaitConnected` wakes immediately on connect/reconnect signals
+  instead of 50 ms polling sleeps.
 
 ## [1.8.4] - 2026-10-23
 
@@ -312,7 +312,9 @@ First public release as a standalone Go module at
   pool with visible drops, `SyncMode` and `GoPerMessage` dispatch, periodic
   status reporting, `Probe` / `MustProbe`.
 
-[Unreleased]: https://github.com/Jolly23/natslink/compare/v1.8.3...HEAD
+[Unreleased]: https://github.com/Jolly23/natslink/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/Jolly23/natslink/compare/v1.8.4...v1.9.0
+[1.8.4]: https://github.com/Jolly23/natslink/compare/v1.8.3...v1.8.4
 [1.8.3]: https://github.com/Jolly23/natslink/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/Jolly23/natslink/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/Jolly23/natslink/compare/v1.8.0...v1.8.1

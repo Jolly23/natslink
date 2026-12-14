@@ -202,13 +202,9 @@ type mirrorMsg struct {
 	failed    atomic.Int32
 }
 
-var mirrorMsgPool = sync.Pool{
-	New: func() any { return &mirrorMsg{} },
-}
-
 // settle records one endpoint's outcome; the last endpoint to settle counts
-// the message as lost at the pool level if no endpoint accepted it, releases
-// the payload reference for GC, and returns the wrapper to the pool.
+// the message as lost at the pool level if no endpoint accepted it and
+// releases the payload reference for GC.
 func (m *mirrorMsg) settle(p *PublisherPool, failed bool) {
 	if failed {
 		m.failed.Add(1)
@@ -218,7 +214,6 @@ func (m *mirrorMsg) settle(p *PublisherPool, failed bool) {
 			p.dropped.Add(1)
 		}
 		m.data = nil
-		mirrorMsgPool.Put(m)
 	}
 }
 
@@ -589,9 +584,7 @@ func (p *PublisherPool) publishAsync(data []byte) error {
 		p.dropped.Add(1)
 		return ErrQueueFull
 	}
-	m := mirrorMsgPool.Get().(*mirrorMsg)
-	m.data = bytes.Clone(data)
-	m.failed.Store(0)
+	m := &mirrorMsg{data: bytes.Clone(data)}
 	m.remaining.Store(int32(len(p.groups)))
 	accepted := 0
 	for i, g := range p.groups {

@@ -1064,6 +1064,16 @@ func (s *Subscriber) IsPaused() bool {
 	return s.paused
 }
 
+// dispatchFor binds an endpoint's rejection-reset latch to dispatch.
+func (s *Subscriber) dispatchFor(l *link) nats.MsgHandler {
+	return func(msg *nats.Msg) {
+		if l.hadRejections.Load() && l.hadRejections.CompareAndSwap(true, false) {
+			s.clearRejections(l)
+		}
+		s.dispatch(msg)
+	}
+}
+
 // dispatch runs on the NATS delivery goroutine (under mirroring each endpoint
 // has its own delivery goroutine sharing this method). In worker-pool mode it
 // only does a non-blocking enqueue, never blocking the delivery goroutine, and
@@ -1074,15 +1084,6 @@ func (s *Subscriber) IsPaused() bool {
 // message is not queued, spawns no goroutine and is not delivered, only counted
 // (Stats.Gated). The DedupSet comes second, so a duplicate copy takes no queue
 // slot and spawns no goroutine either (Stats.Deduped).
-func (s *Subscriber) dispatchFor(l *link) nats.MsgHandler {
-	return func(msg *nats.Msg) {
-		if l.hadRejections.Load() && l.hadRejections.CompareAndSwap(true, false) {
-			s.clearRejections(l)
-		}
-		s.dispatch(msg)
-	}
-}
-
 func (s *Subscriber) dispatch(msg *nats.Msg) {
 	if s.gate != nil && !s.gate() {
 		s.gated.Add(1)
