@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/nats-io/nats.go"
 )
 
 // safeError preserves errors.Is classification without exposing the
@@ -49,8 +51,8 @@ func (e *safeError) As(target any) bool {
 var errorURLPattern = regexp.MustCompile(`(?:nats|tls|wss?)://[^\s<>]+`)
 
 func redactError(rawURL string, err error) error {
-	if err == nil {
-		return nil
+	if err == nil || isStaticNatsSentinel(err) {
+		return err
 	}
 	rs := redactionFor(rawURL)
 	original := err.Error()
@@ -217,4 +219,28 @@ func secretForms(rawURL string) []string {
 func quotedInner(s string) []string {
 	q, a := strconv.Quote(s), strconv.QuoteToASCII(s)
 	return []string{q[1 : len(q)-1], a[1 : len(a)-1]}
+}
+
+// isStaticNatsSentinel reports whether err is a pointer-equal package-level
+// nats.go sentinel whose literal message never carries runtime URL or
+// credential input. Skipping redaction avoids scanning every secret fragment
+// on hot failure paths and keeps short usernames from mangling static text.
+func isStaticNatsSentinel(err error) bool {
+	switch err {
+	case nats.ErrReconnectBufExceeded,
+		nats.ErrConnectionClosed,
+		nats.ErrConnectionDraining,
+		nats.ErrConnectionReconnecting,
+		nats.ErrMaxPayload,
+		nats.ErrInvalidMsg,
+		nats.ErrSlowConsumer,
+		nats.ErrBadSubscription,
+		nats.ErrBadSubject,
+		nats.ErrTimeout,
+		nats.ErrNoResponders,
+		nats.ErrNoServers:
+		return true
+	default:
+		return false
+	}
 }

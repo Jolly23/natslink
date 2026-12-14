@@ -53,7 +53,7 @@ import (
 // Version is the package version. It mirrors the git tag (vX.Y.Z) and is
 // logged at connection start, so operators can see which version each process
 // runs.
-const Version = "1.8.4"
+const Version = "1.8.5"
 
 var (
 	ErrAlreadyStarted = errors.New("natslink: already started")
@@ -115,6 +115,21 @@ func MustProbe(natsURL string) {
 	}
 }
 
+// ProbeEach calls Probe on every URL in order and returns the first error.
+// It is the non-panicking startup check for the mirrored constructors
+// (multiple endpoints), where configuring M endpoints means making M promises.
+// When an element is a comma-separated list (ordered failover within the
+// endpoint), servers are tried in the written order and reaching any one of
+// them counts as success.
+func ProbeEach(natsURLs ...string) error {
+	for _, u := range natsURLs {
+		if err := Probe(u); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // MustProbeEach calls MustProbe on every URL. It is the standard startup
 // fail-fast for the mirrored constructors (multiple endpoints): any endpoint
 // with an environment error panics immediately. Configuring M endpoints means
@@ -124,8 +139,8 @@ func MustProbe(natsURL string) {
 // runtime semantics); note that the worst case is then 5s per server,
 // accumulated serially, so the "surfaces within 5s" promise is per server.
 func MustProbeEach(natsURLs ...string) {
-	for _, u := range natsURLs {
-		MustProbe(u)
+	if err := ProbeEach(natsURLs...); err != nil {
+		panic(err)
 	}
 }
 

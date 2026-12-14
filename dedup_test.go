@@ -100,7 +100,7 @@ func TestDedupSetWindowExpiryAndReinsert(t *testing.T) {
 	if !d.Seen(dedupPayload(0)) {
 		t.Fatal("re-recorded payload lost when its stale slot was reclaimed")
 	}
-	if got := d.seen[d.ring[1].hash]; got != 1 {
+	if got := d.seen[d.ring[1]]; got != 1 {
 		t.Fatalf("mapping for payload 0 points at slot %d, want 1", got)
 	}
 	if len(d.seen) != n {

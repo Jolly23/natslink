@@ -37,6 +37,9 @@ type link struct {
 	done     chan struct{} // closed by Stop; ends the worker / status-report goroutines
 	stopOnce sync.Once
 
+	connectMu sync.Mutex
+	connectCh chan struct{} // closed and replaced on connect/reconnect to wake WaitConnected
+
 	rebuilds      atomic.Uint64
 	dropped       atomic.Uint64
 	slowConsumers atomic.Uint64
@@ -60,6 +63,10 @@ type link struct {
 	onSubRejected func(conn *nats.Conn, err error)
 	// probing coalesces the Subscriber's probes of this link (see Subscriber.probe).
 	probing atomic.Bool
+	// hadRejections marks a link with non-zero consecutive subscription rejections
+	// so the first delivered message can reset the backoff without taking subMu on
+	// the steady-state delivery hot path.
+	hadRejections atomic.Bool
 	// testBeforeInstall, when set, runs between setup and the connection
 	// swap in start (a hook for the Stop-vs-Start race tests).
 	testBeforeInstall func()
@@ -76,6 +83,27 @@ func (l *link) init(o Options, role string) {
 	l.o = o
 	l.role = role
 	l.done = make(chan struct{})
+	l.connectCh = make(chan struct{})
+}
+
+func (l *link) notifyConnected() {
+	l.connectMu.Lock()
+	ch := l.connectCh
+	l.connectCh = make(chan struct{})
+	l.connectMu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func (l *link) connectedSignal() <-chan struct{} {
+	l.connectMu.Lock()
+	if l.connectCh == nil {
+		l.connectCh = make(chan struct{})
+	}
+	ch := l.connectCh
+	l.connectMu.Unlock()
+	return ch
 }
 
 func (l *link) dial() (*nats.Conn, error) {
@@ -132,9 +160,11 @@ func (l *link) dial() (*nats.Conn, error) {
 	opts = append(opts,
 		// -- event callbacks (not overridable) --
 		nats.ConnectHandler(func(c *nats.Conn) {
+			l.notifyConnected()
 			l.o.Logger.Info("[natslink] connected", "client", l.o.Name, "topic", l.o.Topic, "server", c.ConnectedServerName())
 		}),
 		nats.ReconnectHandler(func(c *nats.Conn) {
+			l.notifyConnected()
 			l.o.Logger.Info("[natslink] 🔄 reconnected", "client", l.o.Name, "topic", l.o.Topic, "server", c.ConnectedServerName())
 		}),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
@@ -250,6 +280,7 @@ func (l *link) start() error {
 		return ErrStopped
 	}
 	l.conn.Store(conn)
+	l.notifyConnected()
 	if l.stopped.Load() {
 		// stop may have passed over a nil connection before the store above.
 		l.conn.CompareAndSwap(conn, nil)
@@ -371,6 +402,7 @@ func (l *link) rebuild() {
 			l.absorb(old)
 			discard(old)
 		}
+		l.notifyConnected()
 		l.rebuilds.Add(1)
 		// Double check: if the Swap raced with Stop and Stop already passed over
 		// this connection, close it here.
@@ -513,6 +545,7 @@ func (l *link) IsConnected() bool {
 func (l *link) WaitConnected(timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
+		sig := l.connectedSignal()
 		if l.stopped.Load() {
 			return ErrStopped // a stopped instance is never ready, even if a socket lingers
 		}
@@ -525,7 +558,8 @@ func (l *link) WaitConnected(timeout time.Duration) error {
 			}
 			return ErrNotRunning
 		}
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			status, lastErr := "no-conn", error(nil)
 			if c := l.conn.Load(); c != nil {
 				status = c.Status().String()
@@ -534,7 +568,16 @@ func (l *link) WaitConnected(timeout time.Duration) error {
 			return fmt.Errorf("natslink: %s not connected within %v (status=%s, last_err=%v)",
 				l.o.Name, timeout, status, lastErr)
 		}
-		time.Sleep(50 * time.Millisecond)
+		wait := min(remaining, 20*time.Millisecond)
+		timer := time.NewTimer(wait)
+		select {
+		case <-l.done:
+			timer.Stop()
+			return ErrStopped
+		case <-sig:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 }
 

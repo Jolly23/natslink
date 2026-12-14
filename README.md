@@ -448,7 +448,7 @@ deployment can grow from one tree to several without a code change.
 
 ```go
 urls := []string{"nats://tk@127.0.0.1:4222", "nats://tk@127.0.0.1:4223"}
-natslink.MustProbeEach(urls...) // fail fast per endpoint: M endpoints are M promises
+natslink.MustProbeEach(urls...) // or ProbeEach(urls...) for a returned error; M endpoints are M promises
 
 pub, err := natslink.NewMirroredPublisher(urls, natslink.PublisherOptions{
     Options: natslink.Options{Topic: "events.tx", Name: "edge-pub-tx", Logger: slog.Default()},
@@ -510,10 +510,13 @@ Semantics at a glance:
   applies per endpoint.
 - **Observing endpoint degradation:** connection names carry an `-e<i>` suffix
   so server-side monitoring can attribute them. Pool `Stats()` flattens all
-  members, so one endpoint being down shows as a block of members with
-  `Connected=false`. A mirrored subscriber's merged `Stats().Connected` uses an
-  **all-endpoints threshold**: any endpoint down → `false`, so your existing
-  "degraded" alert covers it with no extra monitoring.
+  members (and `pool.QueueDropped()` sums endpoint queue discards once per
+  endpoint rather than once per member), so one endpoint being down shows as a
+  block of members with `Connected=false`. A mirrored subscriber's merged
+  `Stats().Connected` uses an **all-endpoints threshold**: any endpoint down →
+  `false` (with `Status` reflecting the degraded endpoint rather than
+  `"CONNECTED"`), and `sub.EndpointStats()` splits snapshots per endpoint for
+  attribution.
 - **Mirroring × `SyncMode` warning:** sync mode's "serial and ordered" promise
   does not survive mirroring. M endpoints have M delivery goroutines, so the
   handler is called **concurrently**. A handler relying on sync mode to avoid

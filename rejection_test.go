@@ -259,20 +259,31 @@ func TestIntegrationRejectedSubscriptionRecoversAfterACLReload(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in -short mode")
 	}
-	for name, topic := range map[string]string{"plain": "audit.acl", "escaped": `audit.back\slash`} {
-		t.Run(name, func(t *testing.T) { testACLReloadRecovery(t, topic) })
+	cases := []struct {
+		name  string
+		topic string
+		queue string
+	}{
+		{"plain", "audit.acl", ""},
+		{"escaped", `audit.back\slash`, ""},
+		{"queued", "audit.queued", "workers"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { testACLReloadRecovery(t, tc.topic, tc.queue) })
 	}
 }
 
-func testACLReloadRecovery(t *testing.T, topic string) {
+func testACLReloadRecovery(t *testing.T, topic, queue string) {
 	port := freeLocalPort(t)
 	srv, cfg := launchNATSWithConfig(t, port, aclConfig("other.subject"))
 	waitReady(t, aclURL(port))
 
+	logger := &errorCaptureLogger{}
 	var got atomic.Int64
 	s, err := NewSubscriber(SubscriberOptions{
-		Options: Options{URL: aclURL(port), Topic: topic, ReportInterval: -1},
-		Handler: func(*nats.Msg) { got.Add(1) },
+		Options:    Options{URL: aclURL(port), Topic: topic, ReportInterval: -1, Logger: logger},
+		Handler:    func(*nats.Msg) { got.Add(1) },
+		QueueGroup: queue,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -313,6 +324,16 @@ func testACLReloadRecovery(t *testing.T, topic string) {
 		t.Fatal(err)
 	}
 	waitUntil(t, 5*time.Second, "delivery resumed", func() bool { return got.Load() == 5 })
+	// Receiving a live message on this connection resets the consecutive rejection count,
+	// and a server-rejection retry never emits the resume-failure recovery log line.
+	waitUntil(t, 2*time.Second, "rejection history cleared on delivery", func() bool {
+		s.subMu.Lock()
+		defer s.subMu.Unlock()
+		return s.rejections[s.links[0]] == 0 && !s.links[0].hadRejections.Load()
+	})
+	if strings.Contains(logger.String(), "subscribe retried after failed resume") {
+		t.Fatalf("rejection retry logged false resume message: %s", logger.String())
+	}
 }
 
 // Mirrored: one tree denies the subject, the other allows it. The healthy
@@ -564,4 +585,44 @@ func TestIntegrationRevokedSubscriptionRecovers(t *testing.T) {
 	}
 	publish(3)
 	waitUntil(t, 5*time.Second, "delivery after repair", func() bool { return got.Load() == 5 })
+}
+
+func TestIntegrationMirroredSubscriberDegradedStatusAndEndpointStats(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in -short mode")
+	}
+	port := freeLocalPort(t)
+	launchNATSWithConfig(t, port, aclConfig("audit.degraded"))
+	live := aclURL(port)
+	waitReady(t, live)
+	offline := "nats://127.0.0.1:1"
+
+	for _, urls := range [][]string{{live, offline}, {offline, live}} {
+		ms, err := NewMirroredSubscriber(urls, SubscriberOptions{
+			Options: Options{Topic: "audit.degraded", Name: "deg", ReportInterval: -1},
+			Handler: func(*nats.Msg) {},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ms.MustStart()
+		waitUntil(t, 5*time.Second, "healthy half connected", func() bool {
+			eps := ms.EndpointStats()
+			return eps[0].Connected != eps[1].Connected
+		})
+		merged := ms.Stats()
+		if merged.Connected {
+			ms.Stop()
+			t.Fatalf("urls=%v: merged Connected=true with one offline endpoint", urls)
+		}
+		if merged.Status == "CONNECTED" {
+			ms.Stop()
+			t.Fatalf("urls=%v: merged Status=%q contradicts Connected=false", urls, merged.Status)
+		}
+		if merged.Server == "" {
+			ms.Stop()
+			t.Fatalf("urls=%v: merged Server should still report the healthy endpoint", urls)
+		}
+		ms.Stop()
+	}
 }
